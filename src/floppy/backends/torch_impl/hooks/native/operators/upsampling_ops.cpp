@@ -10,7 +10,7 @@
 
 namespace floppy::native {
 
-std::uint64_t calculate_upsampling_flops(
+OperatorCost calculate_upsampling_flops(
     const at::RecordFunction& function
 ) {
     /*
@@ -27,10 +27,10 @@ std::uint64_t calculate_upsampling_flops(
         !inputs[0].isTensor() ||
         !inputs[1].isIntList()
     ) {
-        return 0;
+        return {};
     }
 
-    const at::Tensor input =
+    const at::Tensor& input =
         inputs[0].toTensor();
 
     if (
@@ -38,7 +38,7 @@ std::uint64_t calculate_upsampling_flops(
         input.dim() < 3 ||
         input.dim() > 5
     ) {
-        return 0;
+        return {};
     }
 
     const std::size_t spatial_dimensions =
@@ -50,7 +50,7 @@ std::uint64_t calculate_upsampling_flops(
         inputs[1].toIntVector();
 
     if (output_size.size() != spatial_dimensions) {
-        return 0;
+        return {};
     }
 
     std::uint64_t output_elements =
@@ -76,10 +76,57 @@ std::uint64_t calculate_upsampling_flops(
             );
     }
 
-    return checked_multiply(
+    const std::uint64_t flops = checked_multiply(
         output_elements,
         4
     );
+    const std::uint64_t output_bytes = checked_multiply(
+        output_elements,
+        tensor_element_bytes(input)
+    );
+    return make_cost(function, flops, output_bytes);
+}
+
+OperatorCost calculate_grid_sampler_flops(
+    const at::RecordFunction& function
+) {
+    const auto inputs = function.inputs();
+
+    if (inputs.size() < 2 || !inputs[0].isTensor() || !inputs[1].isTensor()) {
+        return {};
+    }
+
+    const at::Tensor& input = inputs[0].toTensor();
+    const at::Tensor& grid = inputs[1].toTensor();
+
+    if (
+        !input.defined() ||
+        !grid.defined() ||
+        input.dim() < 4 ||
+        grid.dim() != input.dim() ||
+        input.size(0) != grid.size(0)
+    ) {
+        return {};
+    }
+
+    std::uint64_t output_elements = checked_multiply(
+        dimension_to_uint64(input.size(0)),
+        dimension_to_uint64(input.size(1))
+    );
+
+    for (int64_t d = 1; d < grid.dim() - 1; ++d) {
+        output_elements = checked_multiply(
+            output_elements,
+            dimension_to_uint64(grid.size(d))
+        );
+    }
+
+    const std::uint64_t flops = checked_multiply(output_elements, 4);
+    const std::uint64_t output_bytes = checked_multiply(
+        output_elements,
+        tensor_element_bytes(input)
+    );
+    return make_cost(function, flops, output_bytes);
 }
 
 }  // namespace floppy::native

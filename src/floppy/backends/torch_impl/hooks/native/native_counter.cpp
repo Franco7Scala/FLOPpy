@@ -9,11 +9,14 @@
 #include <ATen/record_function.h>
 #include <pybind11/stl.h>
 
-#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -24,35 +27,71 @@ namespace floppy::native {
 
 class NativeCounter;
 
-thread_local NativeCounter* tls_active_counter = nullptr;
+static thread_local NativeCounter* tls_active_counter = nullptr;
 
-class NativeCounterContext final
+struct ScopeGuardPool {
+    void* slot = nullptr;
+    bool destroyed = false;
+    ~ScopeGuardPool() {
+        destroyed = true;
+        if (slot != nullptr) {
+            ::operator delete(slot);
+            slot = nullptr;
+        }
+    }
+};
+
+static thread_local ScopeGuardPool tls_scope_guard_pool;
+
+class ScopeGuardContext final
     : public at::ObserverContext {
 public:
-    NativeCounterContext(
+    ScopeGuardContext(
         NativeCounter* counter,
-        bool entered_canonical_scope
+        bool disabled_callback
     )
         : counter_(counter),
-          entered_canonical_scope_(entered_canonical_scope) {
+          disabled_callback_(disabled_callback) {
     }
 
-    NativeCounter* counter() const {
-        return counter_;
+    ~ScopeGuardContext() override;
+
+    void release_scope() noexcept;
+
+    static void* operator new(std::size_t size) {
+        if (size == sizeof(ScopeGuardContext) && tls_scope_guard_pool.slot != nullptr) {
+            void* ptr = tls_scope_guard_pool.slot;
+            tls_scope_guard_pool.slot = nullptr;
+            return ptr;
+        }
+        return ::operator new(size);
     }
 
-    bool entered_canonical_scope() const {
-        return entered_canonical_scope_;
+    static void operator delete(void* ptr) noexcept {
+        if (ptr == nullptr) {
+            return;
+        }
+        if (!tls_scope_guard_pool.destroyed && tls_scope_guard_pool.slot == nullptr) {
+            tls_scope_guard_pool.slot = ptr;
+            return;
+        }
+        ::operator delete(ptr);
+    }
+
+    static void operator delete(void* ptr, std::size_t) noexcept {
+        operator delete(ptr);
     }
 
 private:
     NativeCounter* counter_ = nullptr;
-    bool entered_canonical_scope_ = false;
+    bool disabled_callback_ = false;
 };
 
 class NativeCounter {
 public:
-    NativeCounter() = default;
+    explicit NativeCounter(bool collect_diagnostics = false)
+        : collect_diagnostics_(collect_diagnostics) {
+    }
 
     NativeCounter(const NativeCounter&) = delete;
     NativeCounter& operator=(const NativeCounter&) = delete;
@@ -77,13 +116,17 @@ public:
             );
         }
 
-        paused_.store(false, std::memory_order_relaxed);
-        canonical_scope_stack_.clear();
+        paused_ = false;
+        in_canonical_scope_ = false;
 
         tls_active_counter = this;
         active_ = true;
 
         try {
+            static const std::unordered_set<at::RecordScope> kFunctionScopes{
+                at::RecordScope::FUNCTION
+            };
+
             at::RecordFunctionCallback callback(
                 &NativeCounter::on_function_start,
                 &NativeCounter::on_function_end
@@ -94,11 +137,7 @@ public:
                 .needsOutputs(false)
                 .needsIds(false)
                 .samplingProb(1.0)
-                .scopes(
-                    std::unordered_set<at::RecordScope>{
-                        at::RecordScope::FUNCTION
-                    }
-                );
+                .scopes(kFunctionScopes);
 
             callback_handle_ =
                 at::addThreadLocalCallback(
@@ -107,7 +146,7 @@ public:
         }
         catch (...) {
             active_ = false;
-            canonical_scope_stack_.clear();
+            in_canonical_scope_ = false;
             tls_active_counter = nullptr;
             callback_handle_ = at::INVALID_CALLBACK_HANDLE;
             throw;
@@ -124,8 +163,8 @@ public:
             callback_handle_ = at::INVALID_CALLBACK_HANDLE;
         }
 
-        paused_.store(false, std::memory_order_relaxed);
-        canonical_scope_stack_.clear();
+        paused_ = false;
+        in_canonical_scope_ = false;
         active_ = false;
 
         if (tls_active_counter == this) {
@@ -134,45 +173,76 @@ public:
     }
 
     void reset() {
-        event_count_.store(0, std::memory_order_relaxed);
-        total_flops_.store(0, std::memory_order_relaxed);
-        total_bops_.store(0, std::memory_order_relaxed);
-        paused_.store(false, std::memory_order_relaxed);
+        event_count_ = 0;
+        total_flops_ = 0;
+        total_bops_ = 0;
+        total_memory_bytes_ = 0;
+        paused_ = false;
 
-        canonical_scope_stack_.clear();
-        operator_counts_.clear();
-        operator_input_signatures_.clear();
-        operator_flops_.clear();
-        operator_bops_.clear();
-        operator_errors_.clear();
+        in_canonical_scope_ = false;
+        if (!operator_counts_.empty()) {
+            operator_counts_.clear();
+        }
+        if (!operator_input_signatures_.empty()) {
+            operator_input_signatures_.clear();
+        }
+        if (!operator_flops_.empty()) {
+            operator_flops_.clear();
+        }
+        if (!operator_bops_.empty()) {
+            operator_bops_.clear();
+        }
+        if (!operator_memory_bytes_.empty()) {
+            operator_memory_bytes_.clear();
+        }
+        if (!operator_errors_.empty()) {
+            operator_errors_.clear();
+        }
+    }
+
+    void restart() {
+        reset();
+        start();
+    }
+
+    std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>
+    stop_and_consume() {
+        stop();
+        return {
+            total_flops_,
+            total_bops_,
+            total_memory_bytes_
+        };
     }
 
     void pause() {
-        paused_.store(true, std::memory_order_relaxed);
+        paused_ = true;
+        if (active_ && callback_handle_ != at::INVALID_CALLBACK_HANDLE) {
+            at::disableCallback(callback_handle_);
+        }
     }
 
     void resume() {
-        paused_.store(false, std::memory_order_relaxed);
+        paused_ = false;
+        if (
+            active_ &&
+            callback_handle_ != at::INVALID_CALLBACK_HANDLE &&
+            !in_canonical_scope_
+        ) {
+            at::reenableCallback(callback_handle_);
+        }
     }
 
     void add_flops(std::uint64_t value) {
-        const std::uint64_t current =
-            total_flops_.load(std::memory_order_relaxed);
-
-        total_flops_.store(
-            checked_add(current, value),
-            std::memory_order_relaxed
-        );
+        total_flops_ = checked_add(total_flops_, value);
     }
 
     void add_bops(std::uint64_t value) {
-        const std::uint64_t current =
-            total_bops_.load(std::memory_order_relaxed);
+        total_bops_ = checked_add(total_bops_, value);
+    }
 
-        total_bops_.store(
-            checked_add(current, value),
-            std::memory_order_relaxed
-        );
+    void add_memory_bytes(std::uint64_t value) {
+        total_memory_bytes_ = checked_add(total_memory_bytes_, value);
     }
 
     bool active() const {
@@ -180,19 +250,31 @@ public:
     }
 
     bool paused() const {
-        return paused_.load(std::memory_order_relaxed);
+        return paused_;
+    }
+
+    bool collect_diagnostics() const {
+        return collect_diagnostics_;
+    }
+
+    void set_collect_diagnostics(bool enabled) {
+        collect_diagnostics_ = enabled;
     }
 
     std::uint64_t event_count() const {
-        return event_count_.load(std::memory_order_relaxed);
+        return event_count_;
     }
 
     std::uint64_t total_flops() const {
-        return total_flops_.load(std::memory_order_relaxed);
+        return total_flops_;
     }
 
     std::uint64_t total_bops() const {
-        return total_bops_.load(std::memory_order_relaxed);
+        return total_bops_;
+    }
+
+    std::uint64_t total_memory_bytes() const {
+        return total_memory_bytes_;
     }
 
     std::unordered_map<std::string, std::uint64_t>
@@ -215,6 +297,11 @@ public:
         return operator_bops_;
     }
 
+    std::unordered_map<std::string, std::uint64_t>
+    operator_memory_bytes() const {
+        return operator_memory_bytes_;
+    }
+
     std::unordered_map<std::string, std::string>
     operator_errors() const {
         return operator_errors_;
@@ -222,100 +309,11 @@ public:
 
     std::vector<std::string>
     supported_operators() const {
-        return OperatorRegistry::instance()
-            .supported_operators();
+        return registry_->supported_operators();
     }
 
 private:
-    struct CanonicalScopeState {
-        bool has_contribution = false;
-    };
-
-    static bool opens_canonical_scope(
-        const std::string& operator_name
-    ) {
-        static const std::unordered_set<std::string>
-            canonical_scope_operators = {
-                "aten::adaptive_avg_pool1d",
-                "aten::adaptive_avg_pool2d",
-                "aten::adaptive_avg_pool3d",
-
-                "aten::upsample_nearest1d",
-                "aten::_upsample_nearest_exact1d",
-                "aten::upsample_linear1d",
-                "aten::upsample_nearest2d",
-                "aten::_upsample_nearest_exact2d",
-                "aten::upsample_bilinear2d",
-                "aten::_upsample_bilinear2d_aa",
-                "aten::upsample_bicubic2d",
-                "aten::upsample_nearest3d",
-                "aten::_upsample_nearest_exact3d",
-                "aten::upsample_trilinear3d",
-
-                "aten::sort",
-                "aten::argsort",
-
-                "aten::embedding",
-
-                "aten::sub_",
-                "aten::exp_",
-                "aten::log_",
-                "aten::pow_",
-                "aten::neg_",
-                "aten::abs_",
-                "aten::relu_",
-                "aten::sigmoid_",
-                "aten::tanh_",
-                "aten::sqrt_",
-                "aten::rsqrt_",
-                "aten::gelu_",
-                "aten::silu_",
-                "aten::mish_",
-
-                "aten::_foreach_add",
-                "aten::_foreach_add_",
-                "aten::_foreach_sub",
-                "aten::_foreach_sub_",
-                "aten::_foreach_mul",
-                "aten::_foreach_mul_",
-                "aten::_foreach_div",
-                "aten::_foreach_div_",
-                "aten::_foreach_sqrt",
-                "aten::_foreach_sqrt_",
-                "aten::_foreach_exp",
-                "aten::_foreach_exp_",
-                "aten::_foreach_neg",
-                "aten::_foreach_neg_",
-                "aten::_foreach_addcmul",
-                "aten::_foreach_addcmul_",
-                "aten::_foreach_addcdiv",
-                "aten::_foreach_addcdiv_",
-
-                "aten::rnn_tanh",
-                "aten::rnn_relu",
-                "aten::gru",
-                "aten::lstm"
-            };
-
-        return canonical_scope_operators.find(operator_name) !=
-               canonical_scope_operators.end();
-    }
-
-    bool canonical_ancestor_has_contribution() const {
-        for (const CanonicalScopeState& state : canonical_scope_stack_) {
-            if (state.has_contribution) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    void mark_canonical_scopes_contributed() {
-        for (CanonicalScopeState& state : canonical_scope_stack_) {
-            state.has_contribution = true;
-        }
-    }
+    friend class ScopeGuardContext;
 
     static std::unique_ptr<at::ObserverContext>
     on_function_start(
@@ -326,168 +324,126 @@ private:
         if (
             counter == nullptr ||
             !counter->active_ ||
-            counter->paused()
+            counter->paused_
         ) {
             return nullptr;
         }
 
+        if (!counter->collect_diagnostics_ && counter->in_canonical_scope_) {
+            return nullptr;
+        }
+
         const char* raw_name = function.name();
-
-        const std::string operator_name =
-            raw_name != nullptr
-                ? std::string(raw_name)
-                : std::string("<unnamed>");
-
-        const bool enters_canonical_scope =
-            opens_canonical_scope(operator_name);
-
-        bool suppress_flop_calculation = false;
-
-        if (!counter->canonical_scope_stack_.empty()) {
-            suppress_flop_calculation =
-                !enters_canonical_scope ||
-                counter->canonical_ancestor_has_contribution();
+        if (raw_name == nullptr) {
+            return nullptr;
         }
 
-        const bool contributed =
-            counter->record_function(
-                function,
-                suppress_flop_calculation
-            );
-
-        if (contributed) {
-            counter->mark_canonical_scopes_contributed();
+        if (counter->collect_diagnostics_) {
+            counter->record_diagnostics(function, std::string_view(raw_name));
+            if (counter->in_canonical_scope_) {
+                return nullptr;
+            }
         }
 
-        if (enters_canonical_scope) {
-            counter->canonical_scope_stack_.push_back(
-                CanonicalScopeState{contributed}
-            );
+        const OperatorEntry entry = counter->registry_->find_entry(raw_name);
+        if (entry.calculator == nullptr) {
+            return nullptr;
         }
 
-        return std::make_unique<NativeCounterContext>(
-            counter,
-            enters_canonical_scope
-        );
+        try {
+            const OperatorCost cost = entry.calculator(function);
+
+            if (cost.flops == 0 && cost.memory_bytes == 0) {
+                return nullptr;
+            }
+
+            std::uint64_t bops = 0;
+            if (cost.flops > 0) {
+                const std::uint64_t bit_width =
+                    cost.bit_width != 0
+                        ? cost.bit_width
+                        : get_effective_bit_width(function);
+                bops = checked_multiply(cost.flops, bit_width);
+            }
+
+            counter->add_flops(cost.flops);
+            counter->add_bops(bops);
+            counter->add_memory_bytes(cost.memory_bytes);
+
+            if (counter->collect_diagnostics_) {
+                const std::string name_key(raw_name);
+                counter->operator_flops_[name_key] =
+                    checked_add(counter->operator_flops_[name_key], cost.flops);
+                counter->operator_bops_[name_key] =
+                    checked_add(counter->operator_bops_[name_key], bops);
+                counter->operator_memory_bytes_[name_key] =
+                    checked_add(counter->operator_memory_bytes_[name_key], cost.memory_bytes);
+            }
+
+            if (entry.scope_kind == ScopeKind::Leaf) {
+                return nullptr;
+            }
+
+            counter->in_canonical_scope_ = true;
+            bool disabled_callback = false;
+            if (
+                entry.scope_kind == ScopeKind::DeepComposite &&
+                !counter->collect_diagnostics_ &&
+                counter->callback_handle_ != at::INVALID_CALLBACK_HANDLE
+            ) {
+                at::disableCallback(counter->callback_handle_);
+                disabled_callback = true;
+            }
+            return std::make_unique<ScopeGuardContext>(counter, disabled_callback);
+        }
+        catch (const std::exception& error) {
+            if (counter->collect_diagnostics_) {
+                counter->operator_errors_[std::string(raw_name)] = error.what();
+            }
+        }
+        catch (...) {
+            if (counter->collect_diagnostics_) {
+                counter->operator_errors_[std::string(raw_name)] =
+                    "Unknown FLOP/memory calculation error.";
+            }
+        }
+
+        return nullptr;
     }
 
     static void on_function_end(
         const at::RecordFunction&,
         at::ObserverContext* context
     ) {
-        auto* counter_context =
-            dynamic_cast<NativeCounterContext*>(
-                context
-            );
-
-        if (
-            counter_context == nullptr ||
-            !counter_context->entered_canonical_scope()
-        ) {
+        if (context == nullptr) {
             return;
         }
 
-        NativeCounter* counter =
-            counter_context->counter();
-
-        if (
-            counter != nullptr &&
-            !counter->canonical_scope_stack_.empty()
-        ) {
-            counter->canonical_scope_stack_.pop_back();
-        }
+        static_cast<ScopeGuardContext*>(context)->release_scope();
     }
 
-    bool record_function(
+    void record_diagnostics(
         const at::RecordFunction& function,
-        bool suppress_flop_calculation
+        const std::string_view operator_name
     ) {
-        const char* raw_name = function.name();
-
-        const std::string operator_name =
-            raw_name != nullptr
-                ? std::string(raw_name)
-                : std::string("<unnamed>");
-
-        event_count_.fetch_add(
-            1,
-            std::memory_order_relaxed
-        );
-
-        ++operator_counts_[operator_name];
+        ++event_count_;
+        const std::string name_key(operator_name);
+        ++operator_counts_[name_key];
 
         try {
-            operator_input_signatures_[operator_name] =
+            operator_input_signatures_[name_key] =
                 describe_inputs(function);
         }
         catch (const std::exception& error) {
-            operator_input_signatures_[operator_name] =
+            operator_input_signatures_[name_key] =
                 std::string("<input inspection failed: ") +
                 error.what() +
                 ">";
         }
         catch (...) {
-            operator_input_signatures_[operator_name] =
+            operator_input_signatures_[name_key] =
                 "<input inspection failed>";
         }
-
-        if (suppress_flop_calculation) {
-            return false;
-        }
-
-        try {
-            const FlopCalculator calculator =
-                OperatorRegistry::instance().find(
-                    operator_name
-                );
-
-            if (calculator == nullptr) {
-                return false;
-            }
-
-            const std::uint64_t flops =
-                calculator(function);
-
-            if (flops == 0) {
-                return false;
-            }
-
-            const std::uint64_t bit_width =
-                get_effective_bit_width(function);
-
-            const std::uint64_t bops =
-                checked_multiply(
-                    flops,
-                    bit_width
-                );
-
-            operator_flops_[operator_name] =
-                checked_add(
-                    operator_flops_[operator_name],
-                    flops
-                );
-
-            operator_bops_[operator_name] =
-                checked_add(
-                    operator_bops_[operator_name],
-                    bops
-                );
-
-            add_flops(flops);
-            add_bops(bops);
-
-            return true;
-        }
-        catch (const std::exception& error) {
-            operator_errors_[operator_name] =
-                error.what();
-        }
-        catch (...) {
-            operator_errors_[operator_name] =
-                "Unknown FLOP calculation error.";
-        }
-
-        return false;
     }
 
     void stop_noexcept() noexcept {
@@ -504,8 +460,8 @@ private:
         }
 
         callback_handle_ = at::INVALID_CALLBACK_HANDLE;
-        paused_.store(false, std::memory_order_relaxed);
-        canonical_scope_stack_.clear();
+        paused_ = false;
+        in_canonical_scope_ = false;
         active_ = false;
 
         if (tls_active_counter == this) {
@@ -515,17 +471,19 @@ private:
 
 private:
     bool active_ = false;
-    std::atomic<bool> paused_{false};
+    bool collect_diagnostics_ = false;
+    bool in_canonical_scope_ = false;
+    bool paused_ = false;
+
+    const OperatorRegistry* registry_ = &OperatorRegistry::instance();
 
     at::CallbackHandle callback_handle_ =
         at::INVALID_CALLBACK_HANDLE;
 
-    std::vector<CanonicalScopeState>
-        canonical_scope_stack_;
-
-    std::atomic<std::uint64_t> event_count_{0};
-    std::atomic<std::uint64_t> total_flops_{0};
-    std::atomic<std::uint64_t> total_bops_{0};
+    std::uint64_t event_count_ = 0;
+    std::uint64_t total_flops_ = 0;
+    std::uint64_t total_bops_ = 0;
+    std::uint64_t total_memory_bytes_ = 0;
 
     std::unordered_map<std::string, std::uint64_t>
         operator_counts_;
@@ -539,31 +497,68 @@ private:
     std::unordered_map<std::string, std::uint64_t>
         operator_bops_;
 
+    std::unordered_map<std::string, std::uint64_t>
+        operator_memory_bytes_;
+
     std::unordered_map<std::string, std::string>
         operator_errors_;
 };
 
+ScopeGuardContext::~ScopeGuardContext() {
+    release_scope();
+}
+
+void ScopeGuardContext::release_scope() noexcept {
+    if (counter_ != nullptr) {
+        counter_->in_canonical_scope_ = false;
+        if (
+            disabled_callback_ &&
+            counter_->active_ &&
+            counter_->callback_handle_ != at::INVALID_CALLBACK_HANDLE &&
+            !counter_->paused_
+        ) {
+            at::reenableCallback(counter_->callback_handle_);
+        }
+        counter_ = nullptr;
+    }
+}
+
 void bind_native_counter(py::module_& module) {
     module.doc() =
-        "Native FLOP and BOP counter for PyTorch ATen operators.";
+        "Native FLOP, BOP, and memory traffic counter for PyTorch ATen operators.";
 
     py::class_<NativeCounter>(
         module,
         "NativeCounter"
     )
-        .def(py::init<>())
+        .def(
+            py::init<bool>(),
+            py::arg("collect_diagnostics") = false
+        )
         .def("start", &NativeCounter::start)
         .def("stop", &NativeCounter::stop)
         .def("reset", &NativeCounter::reset)
+        .def("restart", &NativeCounter::restart)
+        .def("stop_and_consume", &NativeCounter::stop_and_consume)
         .def("pause", &NativeCounter::pause)
         .def("resume", &NativeCounter::resume)
         .def("add_flops", &NativeCounter::add_flops)
         .def("add_bops", &NativeCounter::add_bops)
+        .def("add_memory_bytes", &NativeCounter::add_memory_bytes)
         .def_property_readonly("active", &NativeCounter::active)
         .def_property_readonly("paused", &NativeCounter::paused)
+        .def_property(
+            "collect_diagnostics",
+            &NativeCounter::collect_diagnostics,
+            &NativeCounter::set_collect_diagnostics
+        )
         .def_property_readonly("event_count", &NativeCounter::event_count)
         .def_property_readonly("total_flops", &NativeCounter::total_flops)
         .def_property_readonly("total_bops", &NativeCounter::total_bops)
+        .def_property_readonly(
+            "total_memory_bytes",
+            &NativeCounter::total_memory_bytes
+        )
         .def_property_readonly("operator_counts", &NativeCounter::operator_counts)
         .def_property_readonly(
             "operator_input_signatures",
@@ -571,6 +566,10 @@ void bind_native_counter(py::module_& module) {
         )
         .def_property_readonly("operator_flops", &NativeCounter::operator_flops)
         .def_property_readonly("operator_bops", &NativeCounter::operator_bops)
+        .def_property_readonly(
+            "operator_memory_bytes",
+            &NativeCounter::operator_memory_bytes
+        )
         .def_property_readonly("operator_errors", &NativeCounter::operator_errors)
         .def_property_readonly(
             "supported_operators",

@@ -1,12 +1,12 @@
 #pragma once
 
-#include <ATen/record_function.h>
+#include "../cost_utils.h"
 
-#include <cstdint>
+#include <ATen/record_function.h>
 
 namespace floppy::native {
 
-std::uint64_t calculate_recurrent_flops(
+OperatorCost calculate_recurrent_flops(
     const at::RecordFunction& function
 );
 

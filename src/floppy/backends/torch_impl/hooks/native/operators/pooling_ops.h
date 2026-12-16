@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/record_function.h>
+#include "../cost_utils.h"
 
-#include <cstdint>
+#include <ATen/record_function.h>
 
 namespace floppy::native {
 
@@ -11,7 +11,7 @@ namespace floppy::native {
  *
  * FLOP = number of output elements.
  */
-std::uint64_t calculate_pooling_flops(
+OperatorCost calculate_pooling_flops(
     const at::RecordFunction& function
 );
 
@@ -20,7 +20,14 @@ std::uint64_t calculate_pooling_flops(
  *
  * FLOP = number of output elements.
  */
-std::uint64_t calculate_adaptive_avg_pooling_flops(
+OperatorCost calculate_adaptive_avg_pooling_flops(
+    const at::RecordFunction& function
+);
+
+/**
+ * Computes cost for adaptive max pooling operations (output + indices).
+ */
+OperatorCost calculate_adaptive_max_pooling_flops(
     const at::RecordFunction& function
 );
 

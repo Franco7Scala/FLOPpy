@@ -1,40 +1,56 @@
 #pragma once
 
-#include <ATen/record_function.h>
+#include "../cost_utils.h"
 
-#include <cstdint>
+#include <ATen/record_function.h>
 
 namespace floppy::native {
 
-std::uint64_t calculate_unary_elementwise_flops(
+OperatorCost calculate_unary_elementwise_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_binary_elementwise_flops(
+OperatorCost calculate_binary_elementwise_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_abs_flops(
+OperatorCost calculate_abs_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_add_inplace_flops(
+OperatorCost calculate_add_inplace_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_inplace_elementwise_flops(
+OperatorCost calculate_inplace_elementwise_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_complex_elementwise_flops(
+OperatorCost calculate_complex_elementwise_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_foreach_elementwise_flops(
+OperatorCost calculate_foreach_elementwise_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_foreach_complex_flops(
+OperatorCost calculate_foreach_complex_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_foreach_lerp_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_foreach_norm_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_lerp_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_glu_flops(
     const at::RecordFunction& function
 );
 

@@ -2,6 +2,9 @@
 
 #include "cost_utils.h"
 
+#include <cstddef>
+#include <cstdint>
+
 namespace floppy::native {
 
 std::uint64_t tensor_bit_width(
@@ -42,10 +45,9 @@ std::uint64_t get_effective_bit_width(
                 return bit_width;
             }
         }
-
-        if (value.isTensorList()) {
-            const auto tensors =
-                value.toTensorVector();
+        else if (value.isTensorList()) {
+            const c10::List<at::Tensor> tensors =
+                value.toTensorList();
 
             for (const at::Tensor& tensor : tensors) {
                 const std::uint64_t bit_width =

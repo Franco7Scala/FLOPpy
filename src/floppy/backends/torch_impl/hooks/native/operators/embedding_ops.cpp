@@ -8,7 +8,7 @@
 
 namespace floppy::native {
 
-std::uint64_t calculate_embedding_flops(
+OperatorCost calculate_embedding_flops(
     const at::RecordFunction& function
 ) {
     /*
@@ -23,20 +23,20 @@ std::uint64_t calculate_embedding_flops(
     const auto inputs = function.inputs();
 
     if (inputs.size() < 2) {
-        return 0;
+        return {};
     }
 
     if (
         !inputs[0].isTensor() ||
         !inputs[1].isTensor()
     ) {
-        return 0;
+        return {};
     }
 
-    const at::Tensor weight =
+    const at::Tensor& weight =
         inputs[0].toTensor();
 
-    const at::Tensor indices =
+    const at::Tensor& indices =
         inputs[1].toTensor();
 
     if (
@@ -44,7 +44,7 @@ std::uint64_t calculate_embedding_flops(
         !indices.defined() ||
         weight.dim() < 2
     ) {
-        return 0;
+        return {};
     }
 
     const std::uint64_t index_count =
@@ -55,10 +55,17 @@ std::uint64_t calculate_embedding_flops(
             weight.size(-1)
         );
 
-    return checked_multiply(
+    const std::uint64_t flops = checked_multiply(
         index_count,
         embedding_dimension
     );
+
+    const std::uint64_t output_bytes = checked_multiply(
+        flops,
+        tensor_element_bytes(weight)
+    );
+
+    return make_cost(function, flops, output_bytes);
 }
 
 }  // namespace floppy::native

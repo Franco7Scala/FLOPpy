@@ -1,32 +1,52 @@
 #pragma once
 
-#include <ATen/record_function.h>
+#include "../cost_utils.h"
 
-#include <cstdint>
+#include <ATen/record_function.h>
 
 namespace floppy::native {
 
-std::uint64_t calculate_dot_flops(
+OperatorCost calculate_dot_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_mv_flops(
+OperatorCost calculate_mv_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_mm_flops(
+OperatorCost calculate_mm_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_bmm_flops(
+OperatorCost calculate_bmm_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_baddbmm_flops(
+OperatorCost calculate_baddbmm_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_addmm_flops(
+OperatorCost calculate_addmm_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_grouped_mm_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_addmv_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_addr_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_cdist_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_pdist_flops(
     const at::RecordFunction& function
 );
 

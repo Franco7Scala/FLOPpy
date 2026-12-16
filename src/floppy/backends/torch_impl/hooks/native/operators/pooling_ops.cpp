@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace floppy::native {
@@ -98,9 +99,92 @@ std::vector<int64_t> normalized_int_list(
     return values;
 }
 
+std::size_t infer_spatial_dimensions(
+    const std::string_view operator_name,
+    const int64_t input_dim
+) {
+    if (operator_name.find("1d") != std::string_view::npos) {
+        return 1;
+    }
+    if (operator_name.find("2d") != std::string_view::npos) {
+        return 2;
+    }
+    if (operator_name.find("3d") != std::string_view::npos) {
+        return 3;
+    }
+    return input_dim >= 2 ? static_cast<std::size_t>(input_dim - 2) : 0;
+}
+
+OperatorCost calculate_adaptive_pooling_impl(
+    const at::RecordFunction& function,
+    const bool with_indices
+) {
+    const auto inputs = function.inputs();
+
+    if (
+        inputs.size() < 2 ||
+        !inputs[0].isTensor() ||
+        !inputs[1].isIntList()
+    ) {
+        return {};
+    }
+
+    const at::Tensor& input = inputs[0].toTensor();
+    if (!input.defined() || input.dim() < 2) {
+        return {};
+    }
+
+    const char* raw_name = function.name();
+    const std::string_view operator_name =
+        raw_name != nullptr ? std::string_view(raw_name) : std::string_view();
+
+    const std::size_t spatial_dimensions =
+        infer_spatial_dimensions(operator_name, input.dim());
+
+    const std::size_t input_dim = static_cast<std::size_t>(input.dim());
+    if (
+        spatial_dimensions == 0 ||
+        input_dim < spatial_dimensions + 1 ||
+        input_dim > spatial_dimensions + 2
+    ) {
+        return {};
+    }
+
+    const std::vector<int64_t> output_size = inputs[1].toIntVector();
+    if (output_size.size() != spatial_dimensions) {
+        return {};
+    }
+
+    const std::size_t leading_dims = input_dim - spatial_dimensions;
+    std::uint64_t output_elements = 1;
+    for (std::size_t d = 0; d < leading_dims; ++d) {
+        output_elements = checked_multiply(
+            output_elements,
+            dimension_to_uint64(input.size(static_cast<int64_t>(d)))
+        );
+    }
+
+    for (const int64_t dimension : output_size) {
+        output_elements = checked_multiply(
+            output_elements,
+            dimension_to_uint64(dimension)
+        );
+    }
+
+    const std::uint64_t elem_bytes = with_indices
+        ? checked_add(
+              tensor_element_bytes(input),
+              static_cast<std::uint64_t>(sizeof(int64_t))
+          )
+        : tensor_element_bytes(input);
+
+    const std::uint64_t output_bytes = checked_multiply(output_elements, elem_bytes);
+    return make_cost(function, output_elements, output_bytes);
+}
+
 }  // namespace
 
-std::uint64_t calculate_pooling_flops(
+OperatorCost calculate_pooling_flops(
     const at::RecordFunction& function
 ) {
     /*
@@ -136,70 +220,56 @@ std::uint64_t calculate_pooling_flops(
         !inputs[2].isIntList() ||
         !inputs[3].isIntList()
     ) {
-        return 0;
+        return {};
     }
 
-    const at::Tensor input =
-        inputs[0].toTensor();
-
-    if (
-        !input.defined() ||
-        input.dim() < 3 ||
-        input.dim() > 5
-    ) {
-        return 0;
+    const at::Tensor& input = inputs[0].toTensor();
+    if (!input.defined() || input.dim() < 2) {
+        return {};
     }
+
+    const char* raw_name = function.name();
+    const std::string_view operator_name =
+        raw_name != nullptr ? std::string_view(raw_name) : std::string_view();
 
     const std::size_t spatial_dimensions =
-        static_cast<std::size_t>(
-            input.dim() - 2
-        );
+        infer_spatial_dimensions(operator_name, input.dim());
+
+    const std::size_t input_dim = static_cast<std::size_t>(input.dim());
+    if (
+        spatial_dimensions == 0 ||
+        input_dim < spatial_dimensions + 1 ||
+        input_dim > spatial_dimensions + 2
+    ) {
+        return {};
+    }
 
     const std::vector<int64_t> kernel =
-        normalized_int_list(
-            inputs[1],
-            spatial_dimensions,
-            1
-        );
+        normalized_int_list(inputs[1], spatial_dimensions, 1);
 
-    std::vector<int64_t> stride =
-        normalized_int_list(
-            inputs[2],
-            spatial_dimensions,
-            0
-        );
+    const std::vector<int64_t> raw_stride = inputs[2].toIntVector();
+    const std::vector<int64_t> stride = raw_stride.empty()
+        ? kernel
+        : normalized_int_list(inputs[2], spatial_dimensions, 0);
 
     const std::vector<int64_t> padding =
-        normalized_int_list(
-            inputs[3],
-            spatial_dimensions,
-            0
-        );
-
-    if (stride.empty()) {
-        stride = kernel;
-    }
+        normalized_int_list(inputs[3], spatial_dimensions, 0);
 
     if (
         kernel.size() != spatial_dimensions ||
         stride.size() != spatial_dimensions ||
         padding.size() != spatial_dimensions
     ) {
-        return 0;
+        return {};
     }
 
-    const std::string operator_name =
-        function.name();
-
     const bool is_max_pool =
-        operator_name.find("max_pool") !=
-        std::string::npos;
+        operator_name.find("max_pool") != std::string_view::npos;
 
-    std::vector<int64_t> dilation(
-        spatial_dimensions,
-        1
-    );
+    const bool with_indices =
+        operator_name.find("with_indices") != std::string_view::npos;
 
+    std::vector<int64_t> dilation(spatial_dimensions, 1);
     bool ceil_mode = false;
 
     if (is_max_pool) {
@@ -208,137 +278,69 @@ std::uint64_t calculate_pooling_flops(
             !inputs[4].isIntList() ||
             !inputs[5].isBool()
         ) {
-            return 0;
+            return {};
         }
 
-        dilation =
-            normalized_int_list(
-                inputs[4],
-                spatial_dimensions,
-                1
-            );
-
-        ceil_mode =
-            inputs[5].toBool();
+        dilation = normalized_int_list(inputs[4], spatial_dimensions, 1);
+        ceil_mode = inputs[5].toBool();
     }
     else {
         if (!inputs[4].isBool()) {
-            return 0;
+            return {};
         }
 
-        ceil_mode =
-            inputs[4].toBool();
+        ceil_mode = inputs[4].toBool();
     }
 
     if (dilation.size() != spatial_dimensions) {
-        return 0;
+        return {};
     }
 
-    std::uint64_t output_elements =
-        dimension_to_uint64(
-            input.size(0)
-        );
-
-    output_elements =
-        checked_multiply(
+    const std::size_t leading_dims = input_dim - spatial_dimensions;
+    std::uint64_t output_elements = 1;
+    for (std::size_t d = 0; d < leading_dims; ++d) {
+        output_elements = checked_multiply(
             output_elements,
-            dimension_to_uint64(
-                input.size(1)
-            )
+            dimension_to_uint64(input.size(static_cast<int64_t>(d)))
         );
+    }
 
     for (
         std::size_t dimension = 0;
         dimension < spatial_dimensions;
         ++dimension
     ) {
-        output_elements =
-            checked_multiply(
-                output_elements,
-                calculate_output_dimension(
-                    input.size(
-                        static_cast<int64_t>(
-                            dimension + 2
-                        )
-                    ),
-                    kernel[dimension],
-                    stride[dimension],
-                    padding[dimension],
-                    dilation[dimension],
-                    ceil_mode
-                )
-            );
-    }
-
-    return output_elements;
-}
-
-std::uint64_t calculate_adaptive_avg_pooling_flops(
-    const at::RecordFunction& function
-) {
-    /*
-     * Signature:
-     *
-     * 0: input
-     * 1: output_size
-     */
-    const auto inputs = function.inputs();
-
-    if (
-        inputs.size() < 2 ||
-        !inputs[0].isTensor() ||
-        !inputs[1].isIntList()
-    ) {
-        return 0;
-    }
-
-    const at::Tensor input =
-        inputs[0].toTensor();
-
-    if (
-        !input.defined() ||
-        input.dim() < 3 ||
-        input.dim() > 5
-    ) {
-        return 0;
-    }
-
-    const std::size_t spatial_dimensions =
-        static_cast<std::size_t>(
-            input.dim() - 2
-        );
-
-    const std::vector<int64_t> output_size =
-        inputs[1].toIntVector();
-
-    if (output_size.size() != spatial_dimensions) {
-        return 0;
-    }
-
-    std::uint64_t output_elements =
-        dimension_to_uint64(
-            input.size(0)
-        );
-
-    output_elements =
-        checked_multiply(
+        output_elements = checked_multiply(
             output_elements,
-            dimension_to_uint64(
-                input.size(1)
+            calculate_output_dimension(
+                input.size(static_cast<int64_t>(leading_dims + dimension)),
+                kernel[dimension],
+                stride[dimension],
+                padding[dimension],
+                dilation[dimension],
+                ceil_mode
             )
         );
-
-    for (const int64_t dimension : output_size) {
-        output_elements =
-            checked_multiply(
-                output_elements,
-                dimension_to_uint64(
-                    dimension
-                )
-            );
     }
 
-    return output_elements;
+    const std::uint64_t elem_bytes = with_indices
+        ? checked_add(tensor_element_bytes(input), static_cast<std::uint64_t>(sizeof(int64_t)))
+        : tensor_element_bytes(input);
+
+    const std::uint64_t output_bytes = checked_multiply(output_elements, elem_bytes);
+    return make_cost(function, output_elements, output_bytes);
+}
+
+OperatorCost calculate_adaptive_avg_pooling_flops(
+    const at::RecordFunction& function
+) {
+    return calculate_adaptive_pooling_impl(function, false);
+}
+
+OperatorCost calculate_adaptive_max_pooling_flops(
+    const at::RecordFunction& function
+) {
+    return calculate_adaptive_pooling_impl(function, true);
 }
 
 }  // namespace floppy::native

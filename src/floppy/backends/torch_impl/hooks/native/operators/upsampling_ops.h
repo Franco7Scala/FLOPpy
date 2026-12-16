@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/record_function.h>
+#include "../cost_utils.h"
 
-#include <cstdint>
+#include <ATen/record_function.h>
 
 namespace floppy::native {
 
@@ -11,7 +11,16 @@ namespace floppy::native {
  *
  * FLOP = 4 * numero_elementi_output
  */
-std::uint64_t calculate_upsampling_flops(
+OperatorCost calculate_upsampling_flops(
+    const at::RecordFunction& function
+);
+
+/**
+ * Computes FLOP and memory cost for grid_sampler_2d / grid_sampler_3d:
+ *
+ * FLOP = 4 * output_elements (bilinear/trilinear interpolation per output coordinate)
+ */
+OperatorCost calculate_grid_sampler_flops(
     const at::RecordFunction& function
 );
 

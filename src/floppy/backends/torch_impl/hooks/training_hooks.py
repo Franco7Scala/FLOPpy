@@ -15,8 +15,8 @@ class TorchTrainingHooks:
         self.loss_forward_calls = 0
         self.loss_backward_calls = 0
         self.optimizer_step_calls = 0
-        self._loss_forward_counter: Optional[UniversalFlopCounter] = None
-        self._optimizer_counter: Optional[UniversalFlopCounter] = None
+        self._loss_forward_counter = UniversalFlopCounter()
+        self._optimizer_counter = UniversalFlopCounter()
         self._loss_forward_active = False
         self._optimizer_active = False
 
@@ -24,11 +24,13 @@ class TorchTrainingHooks:
     # API
     # ------------------------------------------------------------
     def install(self, *, model, loss_fn=None, optimizer=None) -> None:
-        try:
-            self.handles.model_fwd_handle = model.register_forward_hook(self._hook_model_forward)
-        except Exception:
-            cprint("[training_hooks] Warning: model forward hook registration failed. Model forward FLOP/BOP will not be counted.", Color.WARNING)
-            self.handles.model_fwd_handle = None
+        if self.enable_debug_print:
+            try:
+                self.handles.model_fwd_handle = model.register_forward_hook(self._hook_model_forward)
+
+            except Exception:
+                cprint("[training_hooks] Warning: model forward hook registration failed. Model forward FLOP/BOP will not be counted.", Color.WARNING)
+                self.handles.model_fwd_handle = None
 
         if loss_fn is not None:
             try:
@@ -61,6 +63,21 @@ class TorchTrainingHooks:
                 self.handles.opt_step_post_handle = None
 
     def uninstall(self) -> None:
+        try:
+            self._loss_forward_counter.stop()
+
+        except Exception:
+            pass
+        self._loss_forward_active = False
+
+        try:
+            self._optimizer_counter.stop()
+
+        except Exception:
+            pass
+
+        self._optimizer_active = False
+
         self.handles.remove_all()
 
     # ------------------------------------------------------------
@@ -77,14 +94,12 @@ class TorchTrainingHooks:
     # LOSS FORWARD
     # ------------------------------------------------------------
     def _hook_loss_forward_pre(self, module, inputs) -> None:
-        self._loss_forward_counter = UniversalFlopCounter()
         self._loss_forward_active = False
         try:
-            self._loss_forward_counter.__enter__()
+            self._loss_forward_counter.restart()
             self._loss_forward_active = True
 
         except Exception:
-            self._loss_forward_counter = None
             self._loss_forward_active = False
 
     def _hook_loss_forward(self, module, inputs, output) -> None:
@@ -92,10 +107,8 @@ class TorchTrainingHooks:
         flop = 0
         bop = 0
         try:
-            if self._loss_forward_counter is not None and self._loss_forward_active:
-                self._loss_forward_counter.__exit__(None, None, None)
-                flop = int(getattr(self._loss_forward_counter, "flops", 0))
-                bop = int(getattr(self._loss_forward_counter, "bops", 0))
+            if self._loss_forward_active:
+                flop, bop, _ = self._loss_forward_counter.stop_and_consume()
 
         except Exception:
             flop = 0
@@ -103,7 +116,6 @@ class TorchTrainingHooks:
 
         self.tracker._loss_forward_flop += flop
         self.tracker._loss_forward_bop += bop
-        self._loss_forward_counter = None
         self._loss_forward_active = False
         if self.enable_debug_print:
             print(f"[training_hooks] loss forward hook called | loss_forward_flop={flop} | loss_forward_bop={bop}")
@@ -112,14 +124,12 @@ class TorchTrainingHooks:
     # OPTIMIZER
     # ------------------------------------------------------------
     def _hook_optimizer_step_pre(self, optimizer, args, kwargs) -> None:
-        self._optimizer_counter = UniversalFlopCounter()
         self._optimizer_active = False
         try:
-            self._optimizer_counter.__enter__()
+            self._optimizer_counter.restart()
             self._optimizer_active = True
 
         except Exception:
-            self._optimizer_counter = None
             self._optimizer_active = False
 
     def _hook_optimizer_step_post(self, optimizer, args, kwargs) -> None:
@@ -129,10 +139,8 @@ class TorchTrainingHooks:
         bop = 0
         # 1. Try to get FLOPs from the standard ATen Dispatcher
         try:
-            if self._optimizer_counter is not None and self._optimizer_active:
-                self._optimizer_counter.__exit__(None, None, None)
-                flop = int(getattr(self._optimizer_counter, "flops", 0))
-                bop = int(getattr(self._optimizer_counter, "bops", 0))
+            if self._optimizer_active:
+                flop, bop, _ = self._optimizer_counter.stop_and_consume()
 
         except Exception:
             flop = 0
@@ -173,7 +181,6 @@ class TorchTrainingHooks:
         # 3. Update the global tracker states
         self.tracker._optimizer_flop += flop
         self.tracker._optimizer_bop += bop
-        self._optimizer_counter = None
         self._optimizer_active = False
         if self.enable_debug_print:
             print(f"[training_hooks] optimizer step post hook called | optimizer_flop={flop} | optimizer_bop={bop}")

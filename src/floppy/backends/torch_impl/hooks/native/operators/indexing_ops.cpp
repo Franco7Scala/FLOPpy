@@ -11,30 +11,35 @@ namespace floppy::native {
 
 namespace {
 
-at::Tensor tensor_input_at(
+const at::Tensor* tensor_input_at(
     const at::RecordFunction& function,
     const std::size_t index
 ) {
     const auto inputs = function.inputs();
 
     if (index >= inputs.size() || !inputs[index].isTensor()) {
-        return {};
+        return nullptr;
     }
 
-    const at::Tensor tensor = inputs[index].toTensor();
-    return tensor.defined() ? tensor : at::Tensor{};
+    const at::Tensor& tensor = inputs[index].toTensor();
+    return tensor.defined() ? &tensor : nullptr;
 }
 
 }  // namespace
 
-std::uint64_t calculate_destination_indexing_flops(
+OperatorCost calculate_destination_indexing_flops(
     const at::RecordFunction& function
 ) {
-    const at::Tensor destination = tensor_input_at(function, 0);
-    return destination.defined() ? tensor_numel(destination) : 0;
+    const at::Tensor* destination = tensor_input_at(function, 0);
+    if (destination == nullptr) {
+        return {};
+    }
+
+    const std::uint64_t flops = tensor_numel(*destination);
+    return make_cost(function, flops, tensor_bytes(*destination));
 }
 
-std::uint64_t calculate_index_select_flops(
+OperatorCost calculate_index_select_flops(
     const at::RecordFunction& function
 ) {
     const auto inputs = function.inputs();
@@ -45,14 +50,14 @@ std::uint64_t calculate_index_select_flops(
         !inputs[1].isInt() ||
         !inputs[2].isTensor()
     ) {
-        return 0;
+        return {};
     }
 
-    const at::Tensor input = inputs[0].toTensor();
-    const at::Tensor index = inputs[2].toTensor();
+    const at::Tensor& input = inputs[0].toTensor();
+    const at::Tensor& index = inputs[2].toTensor();
 
     if (!input.defined() || !index.defined() || input.dim() <= 0) {
-        return 0;
+        return {};
     }
 
     int64_t dimension = inputs[1].toInt();
@@ -62,7 +67,7 @@ std::uint64_t calculate_index_select_flops(
     }
 
     if (dimension < 0 || dimension >= input.dim()) {
-        return 0;
+        return {};
     }
 
     std::uint64_t output_elements = tensor_numel(index);
@@ -78,21 +83,43 @@ std::uint64_t calculate_index_select_flops(
         );
     }
 
-    return output_elements;
+    const std::uint64_t output_bytes = checked_multiply(
+        output_elements,
+        tensor_element_bytes(input)
+    );
+    return make_cost(function, output_elements, output_bytes);
 }
 
-std::uint64_t calculate_gather_flops(
+OperatorCost calculate_gather_flops(
     const at::RecordFunction& function
 ) {
-    const at::Tensor index = tensor_input_at(function, 2);
-    return index.defined() ? tensor_numel(index) : 0;
+    const at::Tensor* self = tensor_input_at(function, 0);
+    const at::Tensor* index = tensor_input_at(function, 2);
+    if (index == nullptr) {
+        return {};
+    }
+
+    const std::uint64_t flops = tensor_numel(*index);
+    const std::uint64_t elem_bytes =
+        self != nullptr ? tensor_element_bytes(*self) : sizeof(float);
+    const std::uint64_t output_bytes = checked_multiply(flops, elem_bytes);
+    return make_cost(function, flops, output_bytes);
 }
 
-std::uint64_t calculate_bincount_flops(
+OperatorCost calculate_bincount_flops(
     const at::RecordFunction& function
 ) {
-    const at::Tensor input = tensor_input_at(function, 0);
-    return input.defined() ? tensor_numel(input) : 0;
+    const at::Tensor* input = tensor_input_at(function, 0);
+    if (input == nullptr) {
+        return {};
+    }
+
+    const std::uint64_t flops = tensor_numel(*input);
+    const std::uint64_t output_bytes = checked_multiply(
+        flops,
+        static_cast<std::uint64_t>(sizeof(int64_t))
+    );
+    return make_cost(function, flops, output_bytes);
 }
 
 }  // namespace floppy::native

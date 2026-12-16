@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/record_function.h>
+#include "../cost_utils.h"
 
-#include <cstdint>
+#include <ATen/record_function.h>
 
 namespace floppy::native {
 
@@ -11,7 +11,7 @@ namespace floppy::native {
  *
  * numel(input) * log2(max(2, numel(input)))
  */
-std::uint64_t calculate_sorting_flops(
+OperatorCost calculate_sorting_flops(
     const at::RecordFunction& function
 );
 

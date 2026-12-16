@@ -104,7 +104,7 @@ bool has_bias_input(
 
 }  // namespace
 
-std::uint64_t calculate_convolution_flops(
+OperatorCost calculate_convolution_flops(
     const at::RecordFunction& function
 ) {
     /*
@@ -123,7 +123,7 @@ std::uint64_t calculate_convolution_flops(
     const auto inputs = function.inputs();
 
     if (inputs.size() < 9) {
-        return 0;
+        return {};
     }
 
     if (
@@ -136,20 +136,20 @@ std::uint64_t calculate_convolution_flops(
         !inputs[7].isIntList() ||
         !inputs[8].isInt()
     ) {
-        return 0;
+        return {};
     }
 
-    const at::Tensor input =
+    const at::Tensor& input =
         inputs[0].toTensor();
 
-    const at::Tensor weight =
+    const at::Tensor& weight =
         inputs[1].toTensor();
 
     if (
         !input.defined() ||
         !weight.defined()
     ) {
-        return 0;
+        return {};
     }
 
     if (
@@ -157,7 +157,7 @@ std::uint64_t calculate_convolution_flops(
         input.dim() > 5 ||
         weight.dim() != input.dim()
     ) {
-        return 0;
+        return {};
     }
 
     const std::vector<int64_t> stride =
@@ -190,7 +190,7 @@ std::uint64_t calculate_convolution_flops(
         output_padding.size() != spatial_dimensions ||
         groups_signed <= 0
     ) {
-        return 0;
+        return {};
     }
 
     const std::uint64_t groups =
@@ -283,7 +283,7 @@ std::uint64_t calculate_convolution_flops(
                 groups
             ) != input_channels
         ) {
-            return 0;
+            return {};
         }
 
         output_channels =
@@ -333,7 +333,7 @@ std::uint64_t calculate_convolution_flops(
                 );
 
         if (weight_input_channels != input_channels) {
-            return 0;
+            return {};
         }
 
         const std::uint64_t
@@ -379,10 +379,6 @@ std::uint64_t calculate_convolution_flops(
             );
     }
 
-    if (!has_bias_input(inputs)) {
-        return multiplication_flops;
-    }
-
     std::uint64_t output_elements =
         checked_multiply(
             batch,
@@ -395,10 +391,16 @@ std::uint64_t calculate_convolution_flops(
             output_spatial_elements
         );
 
-    return checked_add(
-        multiplication_flops,
-        output_elements
+    const std::uint64_t total_flops = has_bias_input(inputs)
+        ? checked_add(multiplication_flops, output_elements)
+        : multiplication_flops;
+
+    const std::uint64_t output_bytes = checked_multiply(
+        output_elements,
+        tensor_element_bytes(input)
     );
+
+    return make_cost(function, total_flops, output_bytes);
 }
 
 }  // namespace floppy::native

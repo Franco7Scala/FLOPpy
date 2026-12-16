@@ -3,10 +3,127 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 jobs:
-  build-n-publish:
-    name: Build and publish Python distro to PyPI
+  build-linux-wheels:
+    name: Linux wheel (${{ matrix.target.arch }} / ${{ matrix.pytag }})
+    runs-on: ${{ matrix.target.runner }}
+    container:
+      image: ${{ matrix.target.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - arch: x86_64
+            runner: ubuntu-latest
+            image: quay.io/pypa/manylinux_2_28_x86_64
+            torch_extra: "--index-url https://download.pytorch.org/whl/cpu"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64
+            torch_extra: ""
+        pytag: ["cp310-cp310", "cp311-cp311", "cp312-cp312", "cp313-cp313"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies and PyTorch
+        run: |
+          /opt/python/${{ matrix.pytag }}/bin/python -m pip install --upgrade pip setuptools wheel pybind11 ninja
+          /opt/python/${{ matrix.pytag }}/bin/python -m pip install torch ${{ matrix.target.torch_extra }}
+
+      - name: Build raw wheel
+        env:
+          FLOPPY_REQUIRE_NATIVE: "1"
+        run: |
+          /opt/python/${{ matrix.pytag }}/bin/python -m pip wheel . --no-deps --no-build-isolation -w raw_dist/
+
+      - name: Repair wheel with auditwheel
+        run: |
+          auditwheel repair \
+            --exclude libc10.so \
+            --exclude libtorch.so \
+            --exclude libtorch_cpu.so \
+            --exclude libtorch_python.so \
+            -w dist/ raw_dist/*.whl
+
+      - name: Smoke test built wheel
+        run: |
+          /opt/python/${{ matrix.pytag }}/bin/python -m pip install --force-reinstall --no-deps dist/*.whl
+          cd /tmp && /opt/python/${{ matrix.pytag }}/bin/python -c "from floppy.backends.torch_impl.hooks.flop_counter import UniversalFlopCounter, BACKEND_MODE; assert BACKEND_MODE == 'native_aot', BACKEND_MODE; c = UniversalFlopCounter(); print(BACKEND_MODE, c)"
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.target.arch }}-${{ matrix.pytag }}
+          path: dist/*.whl
+
+  build-macos-windows-wheels:
+    name: Wheel (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build dependencies and PyTorch
+        run: python -m pip install --upgrade pip setuptools wheel pybind11 ninja torch
+
+      - name: Build wheel
+        shell: bash
+        env:
+          FLOPPY_REQUIRE_NATIVE: "1"
+        run: python -m pip wheel . --no-deps --no-build-isolation -w dist/
+
+      - name: Smoke test built wheel
+        shell: bash
+        run: |
+          python -m pip install --force-reinstall --no-deps dist/*.whl
+          python -c "import os, tempfile; os.chdir(tempfile.gettempdir()); from floppy.backends.torch_impl.hooks.flop_counter import UniversalFlopCounter, BACKEND_MODE; assert BACKEND_MODE == 'native_aot', BACKEND_MODE; c = UniversalFlopCounter(); print(BACKEND_MODE, c)"
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: dist/*.whl
+
+  build-sdist:
+    name: Build source distribution
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Build source distribution
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist --outdir dist/
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish wheels and sdist to PyPI
+    needs: [build-linux-wheels, build-macos-windows-wheels, build-sdist]
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -17,18 +134,14 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Download all built distributions
+        uses: actions/download-artifact@v4
         with:
-          python-version: "3.10"
+          path: dist
+          merge-multiple: true
 
-      - name: Install build dependencies
-        run: pip install build
-
-      - name: Build binary wheel and source tarball
-        run: python -m build
+      - name: List distribution artifacts
+        run: ls -lh dist/
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

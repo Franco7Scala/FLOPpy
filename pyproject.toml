@@ -1,19 +1,19 @@
 [build-system]
-requires = ["setuptools>=61.0", "pybind11>=2.10.0"]
+requires = ["setuptools>=61.0", "wheel", "pybind11>=2.10.0", "torch>=2.0.0", "ninja>=1.11.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "floppy-tracker"
-version = "0.1.1"
+version = "0.3.0"
 description = "A hardware-agnostic python library to monitor the computational cost of Machine and Deep Learning algorithms."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "GPL-3.0-only"}
 authors = [
   { name="Francesco Scala", email="francesco.scala@icar.cnr.it" },
-  { name="Francesco Mandarino", email="mndfnc04a15d005y@studenti.unical.it" },
   { name="Liliana Martirano", email="liliana.martirano@icar.cnr.it" },
   { name="Luigi Pontieri", email="luigi.pontieri@icar.cnr.it" },
+  { name="Francesco Mandarino", email="francescomandarino81@gmail.com" },
 ]
 keywords = ["Green AI", "Benchmarking", "Hardware-agnostic", "Machine Learning", "Deep learning"]
 classifiers = [
@@ -29,12 +29,21 @@ dependencies = [
     "psutil>=5.9.0",
     "wandb>=0.15.0",
     "pybind11>=2.10.0",
+    "ninja>=1.11.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/Franco7Scala/FLOPpy"
+Homepage = "https://floppy.icar.cnr.it/"
 "Bug Tracker" = "https://github.com/Franco7Scala/FLOPpy/issues"
 Documentation = "https://floppy.readthedocs.io/en/latest/"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"floppy" = [
+    "backends/torch_impl/hooks/native/*.h",
+    "backends/torch_impl/hooks/native/*.cpp",
+    "backends/torch_impl/hooks/native/operators/*.h",
+    "backends/torch_impl/hooks/native/operators/*.cpp",
+]

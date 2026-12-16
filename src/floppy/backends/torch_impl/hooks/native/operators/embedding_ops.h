@@ -1,13 +1,13 @@
 #pragma once
 
-#include <ATen/record_function.h>
+#include "../cost_utils.h"
 
-#include <cstdint>
+#include <ATen/record_function.h>
 
 namespace floppy::native {
 
 /**
- * Computes the historical FLOPpy cost of aten::embedding.
+ * Computes the historical FLOPpy cost and memory traffic of aten::embedding.
  *
  * Legacy convention:
  *
@@ -16,7 +16,7 @@ namespace floppy::native {
  * This is a cost metric maintained for compatibility with the previous implementation, even though
  * embedding is primarily a lookup/memory operation.
  */
-std::uint64_t calculate_embedding_flops(
+OperatorCost calculate_embedding_flops(
     const at::RecordFunction& function
 );
 

@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/record_function.h>
+#include "../cost_utils.h"
 
-#include <cstdint>
+#include <ATen/record_function.h>
 
 namespace floppy::native {
 
@@ -12,7 +12,7 @@ namespace floppy::native {
  *
  * Used for aten::mul_ and aten::div_.
  */
-std::uint64_t calculate_optimizer_unary_inplace_flops(
+OperatorCost calculate_optimizer_unary_inplace_flops(
     const at::RecordFunction& function
 );
 
@@ -24,7 +24,7 @@ std::uint64_t calculate_optimizer_unary_inplace_flops(
  * Convention:
  * 2 FLOP for element.
  */
-std::uint64_t calculate_lerp_inplace_flops(
+OperatorCost calculate_lerp_inplace_flops(
     const at::RecordFunction& function
 );
 
@@ -37,7 +37,19 @@ std::uint64_t calculate_lerp_inplace_flops(
  * Historical FLOPpy convention:
  * 3 FLOP for element.
  */
-std::uint64_t calculate_complex_optimizer_inplace_flops(
+OperatorCost calculate_complex_optimizer_inplace_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_fused_adam_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_fused_sgd_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_fused_adagrad_flops(
     const at::RecordFunction& function
 );
 

@@ -1,20 +1,28 @@
 #pragma once
 
-#include <ATen/record_function.h>
+#include "../cost_utils.h"
 
-#include <cstdint>
+#include <ATen/record_function.h>
 
 namespace floppy::native {
 
-std::uint64_t calculate_native_layer_norm_flops(
+OperatorCost calculate_native_layer_norm_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_rms_norm_flops(
+OperatorCost calculate_rms_norm_flops(
     const at::RecordFunction& function
 );
 
-std::uint64_t calculate_softmax_flops(
+OperatorCost calculate_batch_norm_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_group_norm_flops(
+    const at::RecordFunction& function
+);
+
+OperatorCost calculate_softmax_flops(
     const at::RecordFunction& function
 );
 

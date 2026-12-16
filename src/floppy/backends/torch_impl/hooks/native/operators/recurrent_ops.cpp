@@ -6,8 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
-#include <vector>
+#include <string_view>
 
 namespace floppy::native {
 
@@ -21,7 +20,7 @@ enum class RecurrentKind {
 };
 
 RecurrentKind get_recurrent_kind(
-    const std::string& operator_name
+    const std::string_view operator_name
 ) {
     if (
         operator_name == "aten::rnn_tanh" ||
@@ -60,20 +59,20 @@ std::uint64_t recurrent_elementwise_factor(
 
 }  // namespace
 
-std::uint64_t calculate_recurrent_flops(
+OperatorCost calculate_recurrent_flops(
     const at::RecordFunction& function
 ) {
     const auto inputs = function.inputs();
 
     const char* raw_name = function.name();
-    const std::string operator_name =
-        raw_name != nullptr ? std::string(raw_name) : std::string();
+    const std::string_view operator_name =
+        raw_name != nullptr ? std::string_view(raw_name) : std::string_view();
 
     const RecurrentKind kind =
         get_recurrent_kind(operator_name);
 
     if (kind == RecurrentKind::Unsupported) {
-        return 0;
+        return {};
     }
 
     if (
@@ -85,13 +84,13 @@ std::uint64_t calculate_recurrent_flops(
         !inputs[7].isBool() ||
         !inputs[8].isBool()
     ) {
-        return 0;
+        return {};
     }
 
-    const at::Tensor input = inputs[0].toTensor();
+    const at::Tensor& input = inputs[0].toTensor();
 
     if (!input.defined() || input.dim() != 3) {
-        return 0;
+        return {};
     }
 
     const bool has_biases = inputs[3].toBool();
@@ -100,7 +99,7 @@ std::uint64_t calculate_recurrent_flops(
     const bool batch_first = inputs[8].toBool();
 
     if (num_layers_signed <= 0) {
-        return 0;
+        return {};
     }
 
     const std::uint64_t num_layers =
@@ -117,8 +116,8 @@ std::uint64_t calculate_recurrent_flops(
     const std::uint64_t batch_timesteps =
         checked_multiply(batch, sequence_length);
 
-    const std::vector<at::Tensor> parameters =
-        inputs[2].toTensorVector();
+    const c10::List<at::Tensor> parameters =
+        inputs[2].toTensorList();
 
     const std::size_t tensors_per_block =
         has_biases ? 4 : 2;
@@ -132,13 +131,15 @@ std::uint64_t calculate_recurrent_flops(
         parameters.size() !=
         static_cast<std::size_t>(expected_parameters)
     ) {
-        return 0;
+        return {};
     }
 
     const std::uint64_t elementwise_factor =
         recurrent_elementwise_factor(kind);
 
     std::uint64_t total_flops = 0;
+    std::uint64_t state_elements = 0;
+    std::uint64_t last_hidden_size = 0;
 
     for (
         std::uint64_t block = 0;
@@ -157,7 +158,7 @@ std::uint64_t calculate_recurrent_flops(
             weight_ih.dim() != 2 ||
             weight_hh.dim() != 2
         ) {
-            return 0;
+            return {};
         }
 
         const std::uint64_t weight_elements =
@@ -180,7 +181,7 @@ std::uint64_t calculate_recurrent_flops(
             const at::Tensor& bias_hh = parameters[offset + 3];
 
             if (!bias_ih.defined() || !bias_hh.defined()) {
-                return 0;
+                return {};
             }
 
             const std::uint64_t bias_elements =
@@ -200,6 +201,12 @@ std::uint64_t calculate_recurrent_flops(
 
         const std::uint64_t hidden_size =
             dimension_to_uint64(weight_hh.size(1));
+        last_hidden_size = hidden_size;
+
+        state_elements = checked_add(
+            state_elements,
+            checked_multiply(batch, hidden_size)
+        );
 
         const std::uint64_t elementwise_flops =
             checked_multiply(
@@ -216,7 +223,24 @@ std::uint64_t calculate_recurrent_flops(
             checked_add(total_flops, block_flops);
     }
 
-    return total_flops;
+    const std::uint64_t seq_out_elements = checked_multiply(
+        batch_timesteps,
+        checked_multiply(directions, last_hidden_size)
+    );
+    const std::uint64_t total_state_elements =
+        (kind == RecurrentKind::Lstm)
+            ? checked_multiply(state_elements, 2)
+            : state_elements;
+    const std::uint64_t output_elements = checked_add(
+        seq_out_elements,
+        total_state_elements
+    );
+    const std::uint64_t output_bytes = checked_multiply(
+        output_elements,
+        tensor_element_bytes(input)
+    );
+
+    return make_cost(function, total_flops, output_bytes);
 }
 
 }  // namespace floppy::native
