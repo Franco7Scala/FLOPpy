@@ -1,5 +1,6 @@
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Optional
 
 import platform
@@ -50,20 +51,34 @@ def _bytes_to_gb(x: int) -> float:
     return round(x / (1024 ** 3), 2)
 
 
+@lru_cache(maxsize=1)
 def _get_cpu_name() -> Optional[str]:
     system = platform.system()
     try:
         if system == "Linux":
-            with open("/proc/cpuinfo", "r") as f:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
                 for line in f:
-                    if "model name" in line:
+                    if line.startswith(("model name", "Model", "Hardware")):
                         return line.split(":", 1)[1].strip()
 
         elif system == "Darwin":
             return subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"]).decode("utf-8").strip()
 
         elif system == "Windows":
-            output = subprocess.check_output(["wmic", "cpu", "get", "name"]).decode("utf-8").strip()
+            try:
+                import winreg
+
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                ) as key:
+                    cpu_name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                    if cpu_name:
+                        return str(cpu_name).strip()
+            except Exception:
+                pass
+
+            output = subprocess.check_output(["wmic", "cpu", "get", "name"]).decode("utf-8", errors="replace").strip()
 
             lines = [line.strip() for line in output.split("\n") if line.strip()]
             if len(lines) > 1:
@@ -75,7 +90,8 @@ def _get_cpu_name() -> Optional[str]:
     # Fallback if the OS-specific commands fail
     return platform.processor() or "Unknown CPU"
 
-def get_system_info() -> SystemInfo:
+@lru_cache(maxsize=1)
+def _get_cached_system_info() -> SystemInfo:
     os_name = platform.system()
     os_ver = platform.version()
     machine = platform.machine()
@@ -113,3 +129,7 @@ def get_system_info() -> SystemInfo:
         torch_version=torch_ver,
         sklearn_version=sklearn_ver
     )
+
+
+def get_system_info() -> SystemInfo:
+    return replace(_get_cached_system_info())

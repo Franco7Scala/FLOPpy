@@ -83,7 +83,7 @@ class SklearnBackend(BaseBackend):
                 mem_bytes = x_arr.nbytes
                 if y is not None:
                     mem_bytes += np.asarray(y).nbytes
-
+                # 'fit' is equivalent to training, so we map it to Backward metrics
                 self._accumulate_call(flop, bops, memory_bytes=mem_bytes, is_training=True)
 
             except Exception as e:
@@ -96,12 +96,18 @@ class SklearnBackend(BaseBackend):
     def _wrap_predict(self, fn: Callable) -> Callable:
         def wrapped(X, *args, **kwargs):
             y_pred = fn(X, *args, **kwargs)
-            x_arr = np.asarray(X)
-            flop = self._estimate_predict_flop(x_arr, np.asarray(y_pred))
-            bit_width = self._get_numpy_bit_width(x_arr)
-            bops = int(flop * bit_width)
-            mem_bytes = x_arr.nbytes + np.asarray(y_pred).nbytes
-            self._accumulate_call(flop, bops, memory_bytes=mem_bytes, is_training=False)
+            try:
+                x_arr = np.asarray(X)
+                flop = self._estimate_predict_flop(x_arr, np.asarray(y_pred))
+                bit_width = self._get_numpy_bit_width(x_arr)
+                bops = int(flop * bit_width)
+                mem_bytes = x_arr.nbytes + np.asarray(y_pred).nbytes
+                # 'predict' is inference, so we map it to Forward metrics
+                self._accumulate_call(flop, bops, memory_bytes=mem_bytes, is_training=False)
+
+            except Exception:
+                pass
+
             return y_pred
 
         return wrapped
@@ -109,12 +115,17 @@ class SklearnBackend(BaseBackend):
     def _wrap_predict_proba(self, fn: Callable) -> Callable:
         def wrapped(X, *args, **kwargs):
             proba = fn(X, *args, **kwargs)
-            x_arr = np.asarray(X)
-            flop = self._estimate_predict_flop(x_arr, np.asarray(proba))
-            bit_width = self._get_numpy_bit_width(x_arr)
-            bops = int(flop * bit_width)
-            mem_bytes = x_arr.nbytes + np.asarray(proba).nbytes
-            self._accumulate_call(flop, bops, memory_bytes=mem_bytes, is_training=False)
+            try:
+                x_arr = np.asarray(X)
+                flop = self._estimate_predict_flop(x_arr, np.asarray(proba))
+                bit_width = self._get_numpy_bit_width(x_arr)
+                bops = int(flop * bit_width)
+                mem_bytes = x_arr.nbytes + np.asarray(proba).nbytes
+                self._accumulate_call(flop, bops, memory_bytes=mem_bytes, is_training=False)
+
+            except Exception:
+                pass
+
             return proba
 
         return wrapped
@@ -122,12 +133,17 @@ class SklearnBackend(BaseBackend):
     def _wrap_transform(self, fn: Callable) -> Callable:
         def wrapped(X, *args, **kwargs):
             z = fn(X, *args, **kwargs)
-            x_arr = np.asarray(X)
-            flop = self._estimate_transform_flop(x_arr, np.asarray(z))
-            bit_width = self._get_numpy_bit_width(x_arr)
-            bops = int(flop * bit_width)
-            mem_bytes = x_arr.nbytes + np.asarray(z).nbytes
-            self._accumulate_call(flop, bops, memory_bytes=mem_bytes, is_training=False)
+            try:
+                x_arr = np.asarray(X)
+                flop = self._estimate_transform_flop(x_arr, np.asarray(z))
+                bit_width = self._get_numpy_bit_width(x_arr)
+                bops = int(flop * bit_width)
+                mem_bytes = x_arr.nbytes + np.asarray(z).nbytes
+                self._accumulate_call(flop, bops, memory_bytes=mem_bytes, is_training=False)
+
+            except Exception:
+                pass
+
             return z
 
         return wrapped
@@ -141,7 +157,6 @@ class SklearnBackend(BaseBackend):
         value_flop = int(flop)
         value_bop = int(bop)
         value_mem = int(memory_bytes)
-
         if is_training:
             self._last_batch_backward_flop = value_flop
             self._last_batch_backward_bop = value_bop
@@ -253,6 +268,9 @@ class SklearnBackend(BaseBackend):
             current_model = self.model
 
         if X.ndim != 2:
+            # FLOP formulas assume standard tabular input (n_samples, n_features).
+            # For non-2D inputs the analytical cost model is not reliable,
+            # so we conservatively return 0.
             return 0
 
         n_samples, n_features = X.shape
@@ -263,9 +281,7 @@ class SklearnBackend(BaseBackend):
                 total_flops = 0
                 for est in current_model.estimators_:
                     total_flops += self._estimate_fit_flop(X, y, current_model=est)
-
                 return total_flops
-
             return 0
 
         # ---------------- XGBoost / LightGBM / CatBoost ---------------- #
@@ -275,7 +291,6 @@ class SklearnBackend(BaseBackend):
             depth = getattr(current_model, "max_depth", 6)
             if depth is None or depth <= 0:
                 depth = 6
-
             flop = n_trees * n_samples * n_features * depth * np.log2(max(n_samples, 2))
             return int(flop)
 
@@ -300,18 +315,20 @@ class SklearnBackend(BaseBackend):
         # ---------------- SGDClassifier / SGDRegressor ---------------- #
         if isinstance(current_model, (SGDClassifier, SGDRegressor)):
             iters = self._resolve_effective_iterations(current_model, n_samples)
+
             if y is not None and isinstance(current_model, SGDClassifier):
                 n_classes = len(np.unique(y))
-
             else:
                 n_classes = 1
 
+            # t_ already represents update steps, so we do not multiply by n_samples again
             flop = iters * n_features * max(n_classes, 1)
             return int(flop)
 
         # ---------------- KNN ---------------- #
         if isinstance(current_model, (KNeighborsClassifier, KNeighborsRegressor)):
             algorithm = getattr(current_model, "algorithm", "auto")
+
             if algorithm == "brute":
                 return int(n_samples * n_features)
 
@@ -356,6 +373,7 @@ class SklearnBackend(BaseBackend):
             current_model = self.model
 
         if X.ndim != 2:
+            # Predict formulas assume standard tabular input (n_samples, n_features).
             return 0
 
         n_samples, n_features = X.shape
@@ -367,7 +385,6 @@ class SklearnBackend(BaseBackend):
                 total_flops = 0
                 for est in current_model.estimators_:
                     total_flops += self._estimate_predict_flop(X, y, current_model=est)
-
                 return total_flops
             return 0
 
@@ -378,12 +395,23 @@ class SklearnBackend(BaseBackend):
             depth = getattr(current_model, "max_depth", 6)
             if depth is None or depth <= 0:
                 depth = self._resolve_tree_depth(current_model, n_samples)
-
             flop = n_trees * n_samples * depth
             return int(flop)
 
         # ---------------- Linear / Logistic / SGD ---------------- #
-        if isinstance(current_model, (LinearRegression, Ridge, Lasso, LogisticRegression, SGDClassifier, SGDRegressor, LinearSVC, LinearSVR)):
+        if isinstance(
+            current_model,
+            (
+                LinearRegression,
+                Ridge,
+                Lasso,
+                LogisticRegression,
+                SGDClassifier,
+                SGDRegressor,
+                LinearSVC,
+                LinearSVR,
+            ),
+        ):
             flop = 2 * n_features * n_outputs * n_samples
             return int(flop)
 
@@ -392,7 +420,6 @@ class SklearnBackend(BaseBackend):
             n_train = getattr(current_model, "n_samples_fit_", None)
             if n_train is None and hasattr(current_model, "_fit_X"):
                 n_train = current_model._fit_X.shape[0]
-
             if n_train is None:
                 return 0
 

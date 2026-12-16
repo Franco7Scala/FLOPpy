@@ -2,15 +2,19 @@
 
 [![Paper](https://img.shields.io/badge/Paper-SoftwareX-brightgreen.svg)](https://doi.org/10.1016/j.softx.2026.102865)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Version](https://img.shields.io/badge/Version-0.2.2-orange.svg)](https://pypi.org/project/floppy-tracker/)
+[![Version](https://img.shields.io/badge/Version-0.3.0-orange.svg)](https://pypi.org/project/floppy-tracker/)
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/downloads/)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/floppy-tracker?period=total&units=INTERNATIONAL_SYSTEM&left_color=GREY&right_color=GREEN&left_text=Downloads)](https://pepy.tech/projects/floppy-tracker)
 
 **FLOPpy** is a versatile Python library designed to monitor and estimate the algorithmic workload of both **Deep Learning (PyTorch)** and **Machine Learning (Scikit-learn)** models. 
 
 By systematically tracking **Floating Point Operations (FLOPs)**, **BOPs (Bit-OPerations)** and evaluating **Arithmetic Intensity**, it provides a hardware-independent assessment of the total computational demand, spanning from standard **Forward** and **Backward** passes to **Optimizer updates** and **Loss** evaluations.
+
+Starting from **v0.3.0**, **FLOPpy** integrates a native C++ ATen operator-counting engine that keeps runtime overhead negligible (**< 5%** on realistic training and inference workloads) while preserving exact per-step accounting, making it seamlessly applicable across virtually all experimental settings without perturbing execution pipelines.
+
 ## 🚀 Key Features
 
+* **Negligible Runtime Overhead (< 5%)**: Powered in v0.3.0 by a compiled C++ ATen counting backend (with transparent runtime fallback), enabling exact per-step profiling across all experimental workflows without slowing down training or inference;
 * **Hardware-Agnostic Monitoring**: Provides a standardized measure of computational demand that does not depend on specific hardware characteristics or infrastructure;
 * **Arithmetic Intensity & Roofline Diagnostics**: Automatically calculates the theoretical Arithmetic Intensity (FLOPs/Byte), anchoring your evaluation in the **Roofline Model** to instantly diagnose whether an architecture is fundamentally *compute-bound* or *memory-bound*;
 * **Cross-Framework Support**: Seamlessly profile models from `torch` (including `Hugging Face` models) and `scikit-learn` using a unified API;
@@ -115,7 +119,7 @@ report = tracker.report(print_summary=True)
 #### **PyTorch: Unified Dispatch & Patching**
 The library avoids the overhead and limitations of traditional per-module hooks by operating directly at the functional and tensor level:
 
-* **Root Hooks & Low-Level Dispatching:** Instead of attaching hooks to every single sub-module, FLOPpy attaches a single boundary hook to the root model. Inside this forward pass, it deploys `TorchDispatchMode` via the `UniversalFlopCounter` to intercept underlying C++ ATen dispatch calls in real-time. This captures all mathematical operations, including those occurring outside of standard `nn.Module` objects, such as residual skip connections and element-wise tensor manipulations;
+* **Root Hooks & Low-Level Dispatching:** Instead of attaching hooks to every single sub-module, FLOPpy attaches a single boundary hook to the root model. Inside this forward pass, the `UniversalFlopCounter` intercepts underlying C++ ATen dispatch calls in real-time via a native `at::RecordFunction` C++ engine (falling back transparently to `TorchDispatchMode` when compiled extensions are unavailable). This captures all mathematical operations, including those occurring outside of standard `nn.Module` objects, such as residual skip connections and element-wise tensor manipulations;
 * **Transparent Backward Tracking:** Implements safe monkey-patching of `torch.Tensor.backward`. This encapsulates the entire Autograd graph execution within a tracking context, overcoming the well-known architectural limitations of standard PyTorch backward hooks on container modules (e.g., `nn.Sequential`);
 * **Optimizer & Loss Hooks:** Utilizes targeted `TorchTrainingHooks` to intercept `optimizer.step()` calls and loss function evaluations. It features a specialized **"Escape Hatch"** fallback logic to accurately estimate the workload of fused or quantized optimizers (e.g., *BitsAndBytes*, *Apex*, *DeepSpeed*) that execute custom C++/CUDA kernels and bypass the standard PyTorch dispatcher.
 

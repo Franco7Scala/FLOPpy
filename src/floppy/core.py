@@ -20,7 +20,14 @@ class Tracker(AbstractContextManager):
     - Generate the final summary for loggers and reports
     """
 
-    def __init__(self, model, backend: str = "auto", export_path: Optional[str] = None, wandb_config: Optional[WandbConfiguration] = None, run_name: Optional[str] = None):
+    def __init__(
+        self,
+        model,
+        backend: str = "auto",
+        export_path: Optional[str] = None,
+        wandb_config: Optional[WandbConfiguration] = None,
+        run_name: Optional[str] = None,
+    ):
         self.logger = create_logger(export_path=export_path, wandb_config=wandb_config, run_name=run_name)
         self.backend = create_backend(model, backend, logger=self.logger)
 
@@ -233,4 +240,8 @@ class Tracker(AbstractContextManager):
         }
 
     def build_progress_dict(self) -> Dict[str, Any]:
+        """
+        Returns the current accumulated FLOP/BOP/AI snapshot.
+        Used for intermediate batch/epoch logging.
+        """
         return self.build_summary_dict()

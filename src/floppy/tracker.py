@@ -18,7 +18,7 @@ class FLOPpyTracker:
     Supported usage patterns:
     1) Immediate-start mode:
         tracker = FLOPpyTracker(...)
-        tracker.run(model=model, optimizer=optimizer, loss_fn=loss_fn)
+        tracker.run(model=model, optimizer=optimizer, criterion=criterion)
         ...
         tracker.batch()
         tracker.epoch()
@@ -26,7 +26,7 @@ class FLOPpyTracker:
 
     2) Context-manager mode:
         with FLOPpyTracker(...) as tracker:
-            tracker.start(model=model, optimizer=optimizer, loss_fn=loss_fn)
+            tracker.start(model=model, optimizer=optimizer, criterion=criterion)
             ...
             tracker.batch()
             tracker.epoch()
@@ -125,7 +125,7 @@ class FLOPpyTracker:
         Start monitoring.
         It can be used directly inside a context manager:
             with FLOPpyTracker(...) as tracker:
-                tracker.start(model=..., optimizer=..., loss_fn=..., tokenizer=...)
+                tracker.start(model=..., optimizer=..., criterion=..., tokenizer=...)
                 ...
                 tracker.stop()
         """
@@ -289,8 +289,8 @@ class FLOPpyTracker:
         loss_backward_bop = int(getattr(tracker_obj, "total_loss_backward_bop", 0))
         overall_bop = int(getattr(tracker_obj, "total_overall_bop", 0))
         arithmetic_intensity = float(getattr(tracker_obj, "arithmetic_intensity", 0.0))
-        forward_memory_bytes = int(getattr(tracker_obj, "total_model_forward_memory_bytes", 0.0))
-        backward_memory_bytes = int(getattr(tracker_obj, "total_model_backward_memory_bytes", 0.0))
+        forward_memory_bytes = int(getattr(tracker_obj, "total_model_forward_memory_bytes", 0))
+        backward_memory_bytes = int(getattr(tracker_obj, "total_model_backward_memory_bytes", 0))
 
         model_architecture = "unknown"
         model_device = "CPU"

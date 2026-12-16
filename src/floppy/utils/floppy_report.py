@@ -49,9 +49,9 @@ class FLOPpyReport:
     overall_flop: int
     #: The total aggregated BOPs across the entire tracked pipeline.
     overall_bop: int
-    #: The peak memory footprint (in bytes) during the forward pass.
+    #: The total memory traffic (in bytes) during the forward pass.
     forward_memory_bytes: int
-    #: The peak memory footprint (in bytes) during the backward pass.
+    #: The total memory traffic (in bytes) during the backward pass.
     backward_memory_bytes: int
     #: The arithmetic intensity (FLOPs per byte of memory access).
     arithmetic_intensity: float
